@@ -54,3 +54,14 @@ def test_load_settings_reads_env_file_and_anchors_paths(tmp_path, monkeypatch):
 def test_load_settings_missing_env_file(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_settings(tmp_path / "nope.env")
+
+
+def test_retry_settings_defaults_and_overrides(tmp_path):
+    base = {"TG_API_ID": "1", "TG_API_HASH": "h", "TG_TARGET": "@bot"}
+    default = Settings.from_mapping(base, tmp_path)
+    assert (default.retries, default.retry_delay, default.max_failures) == (3, 5.0, 5)
+    custom = Settings.from_mapping(
+        {**base, "RETRIES": "0", "RETRY_DELAY": "1.5", "MAX_FAILURES": "0"}, tmp_path)
+    assert (custom.retries, custom.retry_delay, custom.max_failures) == (0, 1.5, 0)
+    with pytest.raises(ValueError, match="retries"):
+        Settings.from_mapping({**base, "RETRIES": "-1"}, tmp_path)

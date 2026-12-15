@@ -3,7 +3,10 @@
 Required: ``TG_API_ID``, ``TG_API_HASH`` (from https://my.telegram.org) and
 ``TG_TARGET`` (bot or chat that returns the PDFs). Optional: ``OUTPUT_DIR``,
 ``TG_SESSION``, ``RESPONSE_TIMEOUT`` (s), ``POLL_INTERVAL`` (s),
-``PAUSE_BETWEEN_DOIS`` (s). Relative paths resolve against the directory of
+``PAUSE_BETWEEN_DOIS`` (s), ``RETRIES`` (extra attempts per DOI after a lost
+connection or rate limit), ``RETRY_DELAY`` (s, first wait before a retry;
+tripled each time), ``MAX_FAILURES`` (stop the batch after this many DOIs in
+a row fail for a reason that is not the bot's answer; 0 = never). Relative paths resolve against the directory of
 the ``.env`` file that was loaded, or the current directory if there is none,
 so a later change of working directory cannot move the session file.
 """
@@ -28,15 +31,17 @@ class Settings:
     timeout: float = 180.0
     poll_interval: float = 3.0
     pause_between_dois: float = 3.0
+    retries: int = 3
+    retry_delay: float = 5.0
+    max_failures: int = 5
 
     def __post_init__(self) -> None:
         for name in ("timeout", "poll_interval"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
-        if self.pause_between_dois < 0:
-            raise ValueError(
-                f"pause_between_dois must be >= 0, got {self.pause_between_dois}"
-            )
+        for name in ("pause_between_dois", "retry_delay", "retries", "max_failures"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be >= 0, got {getattr(self, name)}")
 
     @classmethod
     def from_mapping(cls, env: Mapping[str, str], base_dir: Path) -> "Settings":
@@ -74,6 +79,9 @@ class Settings:
             timeout=_number("RESPONSE_TIMEOUT", 180.0),
             poll_interval=_number("POLL_INTERVAL", 3.0),
             pause_between_dois=_number("PAUSE_BETWEEN_DOIS", 3.0),
+            retries=int(_number("RETRIES", 3)),
+            retry_delay=_number("RETRY_DELAY", 5.0),
+            max_failures=int(_number("MAX_FAILURES", 5)),
         )
 
 

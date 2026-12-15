@@ -41,7 +41,7 @@ def test_output_dir_flag_overrides_env_and_creates_folder(tmp_path, monkeypatch)
         "TG_API_ID=1\nTG_API_HASH=h\nTG_TARGET=@bot\nOUTPUT_DIR=from_env\n")
     seen = {}
 
-    async def fake_run_batch(settings, dois, store, force):
+    async def fake_run_batch(settings, dois, store, force, skip_timeouts):
         seen["output_dir"] = settings.output_dir
         seen["dois"] = list(dois)
         return {"downloaded": len(dois)}

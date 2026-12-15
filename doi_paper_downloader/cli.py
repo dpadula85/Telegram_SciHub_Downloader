@@ -2,22 +2,24 @@
 
 DOIs come from the command line or, if none are given, from ``--input``.
 Exit status: 0 all DOIs downloaded or already present, 1 at least one DOI
-failed (timeout, rate limit, error), 2 bad configuration or input,
-130 interrupted.
+failed (timeout, rate limit, error), the batch stopped early or Telegram could
+not be reached, 2 bad configuration or input, 130 interrupted (Ctrl-C, or
+SIGTERM/SIGHUP such as a closed terminal; run again to resume).
 """
 
 import argparse as arg
 import asyncio
 import dataclasses
 import logging
+import signal
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from . import __version__
 from .config import load_settings
 from .dois import normalize_doi, read_dois
-from .fetcher import run_batch
+from .fetcher import run_batch, say
 from .store import DownloadStore
 
 log = logging.getLogger(__package__)
@@ -31,6 +33,9 @@ examples:
   doi-paper-downloader 10.1038/s41586-020-2649-2
   doi-paper-downloader -i dois.txt -o ~/papers
   doi-paper-downloader --env-file ~/.config/doi/.env --timeout 300 -i dois.txt
+
+long list, survives closing the terminal; run the same line again to resume:
+  nohup doi-paper-downloader -i dois.txt -o ~/papers > run.out 2>&1 &
 """
 
 
@@ -73,6 +78,16 @@ def build_parser() -> arg.ArgumentParser:
     parser.add_argument("--timeout", type=float,
                         help="seconds to wait for a PDF per DOI "
                              "(default: RESPONSE_TIMEOUT from .env, else 180)")
+    parser.add_argument("--retries", type=int,
+                        help="extra attempts per DOI after a lost connection or rate "
+                             "limit (default: RETRIES from .env, else 3)")
+    parser.add_argument("--max-failures", type=int,
+                        help="stop after this many DOIs in a row failed on the "
+                             "connection or rate limit, 0 = never "
+                             "(default: MAX_FAILURES from .env, else 5)")
+    parser.add_argument("--skip-timeouts", action="store_true",
+                        help="do not request again DOIs that timed out earlier "
+                             "(the bot probably lacks them)")
     parser.add_argument("--env-file", type=Path,
                         help="settings file (default: nearest .env above the cwd)")
     parser.add_argument("--force", action="store_true",
@@ -99,6 +114,30 @@ def _collect_dois(args: arg.Namespace) -> List[str]:
     return found
 
 
+def _stop_on_signal(signum, frame) -> None:
+    """Treat SIGTERM/SIGHUP like Ctrl-C so the report is written and the run can resume."""
+    raise KeyboardInterrupt
+
+
+def install_signal_handlers() -> Dict[int, Any]:
+    """SIGTERM always; SIGHUP unless ignored (``nohup`` asks for the run to go on).
+
+    Returns the handlers replaced, for ``restore_signal_handlers``.
+    """
+    previous: Dict[int, Any] = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        signum = getattr(signal, name, None)
+        current = signal.getsignal(signum) if signum is not None else signal.SIG_IGN
+        if current is not signal.SIG_IGN:
+            previous[signum] = signal.signal(signum, _stop_on_signal)
+    return previous
+
+
+def restore_signal_handlers(previous: Dict[int, Any]) -> None:
+    for signum, handler in previous.items():
+        signal.signal(signum, handler)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     setup_logging(args.verbose)
@@ -110,6 +149,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 settings, output_dir=args.output_dir.expanduser().resolve())
         if args.timeout is not None:
             settings = dataclasses.replace(settings, timeout=args.timeout)
+        if args.retries is not None:
+            settings = dataclasses.replace(settings, retries=args.retries)
+        if args.max_failures is not None:
+            settings = dataclasses.replace(settings, max_failures=args.max_failures)
         dois = _collect_dois(args)
     except (FileNotFoundError, ValueError) as exc:
         log.error("%s", exc)
@@ -121,25 +164,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     settings.output_dir.mkdir(parents=True, exist_ok=True)
     setup_logging(args.verbose, args.log_file or settings.output_dir / DEFAULT_LOG_NAME)
 
+    previous_handlers = install_signal_handlers()
     try:
         with DownloadStore(settings.output_dir / "downloads.sqlite3") as store:
             try:
-                outcomes = asyncio.run(run_batch(settings, dois, store, args.force))
+                outcomes = asyncio.run(run_batch(
+                    settings, dois, store, args.force, args.skip_timeouts))
             finally:
                 report = settings.output_dir / "download_report.csv"
                 store.export_csv(report)
     except KeyboardInterrupt:
-        print("\nInterrupted. Run again to resume the batch.")
+        say("\nInterrupted. Run again to resume the batch.")
         return 130
     except ValueError as exc:
         log.error("%s", exc)
         return 2
+    except ConnectionError as exc:
+        log.error("could not connect to Telegram (%s: %s). Check the network and "
+                  "run the same command again.", type(exc).__name__, exc)
+        return 1
     except EOFError:
         log.error("Telegram asked for a login code or password but there is no "
                   "terminal input. Run the command once interactively to log in.")
         return 2
+    finally:
+        restore_signal_handlers(previous_handlers)
 
     summary = ", ".join(f"{n} {status}" for status, n in sorted(outcomes.items()))
-    print(f"\nSummary: {summary}")
-    print(f"Report: {report}")
+    say(f"\nSummary: {summary}")
+    say(f"Report: {report}")
     return 0 if set(outcomes) <= {"downloaded", "skipped"} else 1
